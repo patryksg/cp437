@@ -1,6 +1,6 @@
 /* cp437 - Emulate a CP437 (IBMPC) character set terminal.  Works best on a UTF-8 terminal.
- * 
- * Usage: cp437 <command> [args...]
+ *
+ * Usage: cp437 [-u] <command> [args...]
  *
  * Kevin Easton, June 2011.
  * Released under the 3-clause BSD license - see COPYRIGHT file for details.
@@ -75,6 +75,158 @@ ssize_t copy_converted(int to_fd, int from_fd, struct conv *conv)
 	return nbytes;
 }
 
+/* copy_raw()
+ *
+ * Copies bytes from one file descriptor to another unchanged.
+ */
+ssize_t copy_raw(int to_fd, int from_fd)
+{
+	char buf[4096];
+	ssize_t nbytes;
+
+	nbytes = read(from_fd, buf, sizeof buf);
+	if (nbytes > 0)
+		write(to_fd, buf, nbytes);
+	return nbytes;
+}
+
+/* utf8_seq()
+ *
+ * Checks for a UTF-8 sequence at the start of 'p' (with 'n' bytes available).
+ * Returns the sequence length (1-4) if valid, 0 if invalid, or -1 if the
+ * available bytes are a valid prefix of a sequence that needs more bytes.
+ * Overlong encodings, surrogates and values above U+10FFFF are rejected.
+ */
+static int utf8_seq(const unsigned char *p, size_t n)
+{
+	unsigned char c = p[0];
+	unsigned char lo = 0x80, hi = 0xBF;
+	int len, i;
+
+	if (c < 0x80)
+		return 1;
+	else if (c < 0xC2)
+		return 0;
+	else if (c < 0xE0)
+		len = 2;
+	else if (c < 0xF0) {
+		len = 3;
+		if (c == 0xE0) lo = 0xA0;
+		if (c == 0xED) hi = 0x9F;
+	} else if (c < 0xF5) {
+		len = 4;
+		if (c == 0xF0) lo = 0x90;
+		if (c == 0xF4) hi = 0x8F;
+	} else
+		return 0;
+
+	for (i = 1; i < len; i++) {
+		if ((size_t)i >= n)
+			return -1;
+		if (i == 1) {
+			if (p[i] < lo || p[i] > hi)
+				return 0;
+		} else {
+			if (p[i] < 0x80 || p[i] > 0xBF)
+				return 0;
+		}
+	}
+	return len;
+}
+
+/* conv_write()
+ *
+ * Converts 'len' bytes at 'ptr' through 'cd' and writes them to 'to_fd'.
+ */
+static void conv_write(int to_fd, iconv_t cd, char *ptr, size_t len)
+{
+	while (len > 0) {
+		char outbuf[8192];
+		char *outptr = outbuf;
+		size_t outbytesleft = sizeof outbuf;
+
+		if (iconv(cd, &ptr, &len, &outptr, &outbytesleft) == (size_t)-1) {
+			if (errno == EILSEQ) {
+				ptr++;
+				len--;
+			} else if (errno != E2BIG) {
+				len = 0;
+			}
+		}
+		if (outptr > outbuf)
+			write(to_fd, outbuf, outptr - outbuf);
+	}
+}
+
+/* copy_output_utf8()
+ *
+ * Copies child output to the terminal for the -u (UTF-8 passthrough) mode.
+ * ASCII is written unchanged.  Each maximal run of high bytes (>= 0x80) is
+ * validated as UTF-8: runs that are valid UTF-8 in their entirety are passed
+ * through unchanged (text from UTF-8 sources, e.g. emoji and accented
+ * characters on IRC), while invalid runs are converted from CP437 (line
+ * drawing and ANSI art).  CP437 art almost always appears in runs of several
+ * high bytes that do not form valid UTF-8, so the ambiguity is rarely hit in
+ * practice.  An incomplete UTF-8 sequence at the end of the buffer is carried
+ * over to the next read.
+ */
+ssize_t copy_output_utf8(int to_fd, int from_fd, struct conv *conv)
+{
+	ssize_t nbytes;
+	unsigned char *buf = (unsigned char *)conv->buf;
+	size_t total, pos = 0;
+
+	nbytes = read(from_fd, conv->buf + conv->bytesleft, sizeof conv->buf - conv->bytesleft);
+	if (nbytes < 1)
+		return nbytes;
+	total = conv->bytesleft + nbytes;
+	conv->bytesleft = 0;
+
+	while (pos < total) {
+		size_t start = pos;
+		size_t q, carry;
+		int valid;
+
+		if (buf[pos] < 0x80) {
+			while (pos < total && buf[pos] < 0x80)
+				pos++;
+			write(to_fd, buf + start, pos - start);
+			continue;
+		}
+
+		while (pos < total && buf[pos] >= 0x80)
+			pos++;
+
+		q = start;
+		carry = 0;
+		valid = 1;
+		while (q < pos) {
+			int len = utf8_seq(buf + q, pos - q);
+			if (len > 0) {
+				q += len;
+			} else if (len < 0 && pos == total) {
+				carry = pos - q;
+				break;
+			} else {
+				valid = 0;
+				break;
+			}
+		}
+
+		if (valid) {
+			if (q > start)
+				write(to_fd, buf + start, q - start);
+			if (carry > 0)
+				memmove(conv->buf, buf + q, carry);
+			conv->bytesleft = carry;
+		} else {
+			conv_write(to_fd, conv->cd, conv->buf + start, pos - start);
+		}
+	}
+
+	return nbytes;
+}
+
 /* A pipe and a signal handlers to allow some signals to be handled by the main select() loop. */
 int signal_pipe[2];
 
@@ -93,6 +245,8 @@ int main(int argc, char *argv[])
 	int master;
 	int status;
 	int nfds;
+	int utf8_passthrough = 0;
+	int argi = 1;
 	pid_t childpid;
 	struct termios term;
 	struct termios term_orig;
@@ -103,8 +257,15 @@ int main(int argc, char *argv[])
 	/* Set up the LC_CTYPE locale - the character set of the real terminal */
 	setlocale(LC_CTYPE, "");
 
-	if (argc < 2) {
-		fprintf(stderr, "Usage: %s <command> [args...]\n", argv[0]);
+	if (argi < argc && strcmp(argv[argi], "-u") == 0) {
+		utf8_passthrough = 1;
+		argi++;
+	}
+
+	if (argi >= argc) {
+		fprintf(stderr, "Usage: %s [-u] <command> [args...]\n"
+		    "  -u  pass valid UTF-8 child output through unconverted, and pass\n"
+		    "      terminal input through unconverted\n", argv[0]);
 		return 2;
 	}
 
@@ -122,20 +283,22 @@ int main(int argc, char *argv[])
 	 * character set defined by the locale.  This isn't guaranteed by POSIX, but then _nothing_
 	 * about iconv is guaranteed by POSIX.
 	 */
-	if ((to_child.cd = iconv_open("CP437//TRANSLIT", "")) == (iconv_t)-1) {
-		perror("iconv_open(CP437//TRANSLIT, \"\")");
-		return 1;
+	if (!utf8_passthrough) {
+		if ((to_child.cd = iconv_open("CP437//TRANSLIT", "")) == (iconv_t)-1) {
+			perror("iconv_open(CP437//TRANSLIT, \"\")");
+			return 1;
+		}
+		to_child.bytesleft = 0;
 	}
 	if ((from_child.cd = iconv_open("//TRANSLIT", "CP437")) == (iconv_t)-1) {
 		perror("iconv_open(//TRANSLIT, \"CP437\")");
 		return 1;
 	}
-	to_child.bytesleft = 0;
 	from_child.bytesleft = 0;
 
 	/* Create and execute the child process */
 	childpid = forkpty(&master, NULL, &term, &win);
-	
+
 	switch(childpid)
 	{
 		case -1:
@@ -145,7 +308,7 @@ int main(int argc, char *argv[])
 		case 0:
 			/* Munge the locale for the child - probably not the best way to do this. */
 			putenv("LANG=C");
-			execvp(argv[1], argv + 1);
+			execvp(argv[argi], argv + argi);
 			perror("exec");
 			return 1;
 
@@ -192,13 +355,19 @@ int main(int argc, char *argv[])
 		}
 
 		if (FD_ISSET(STDIN_FILENO, &readfds)) {
-			nbytes = copy_converted(master, STDIN_FILENO, &to_child);
+			if (utf8_passthrough)
+				nbytes = copy_raw(master, STDIN_FILENO);
+			else
+				nbytes = copy_converted(master, STDIN_FILENO, &to_child);
 			if (nbytes < 1)
 				break;
 		}
 
 		if (FD_ISSET(master, &readfds)) {
-			nbytes = copy_converted(STDOUT_FILENO, master, &from_child);
+			if (utf8_passthrough)
+				nbytes = copy_output_utf8(STDOUT_FILENO, master, &from_child);
+			else
+				nbytes = copy_converted(STDOUT_FILENO, master, &from_child);
 			if (nbytes < 1)
 				break;
 		}
@@ -250,4 +419,3 @@ int main(int argc, char *argv[])
 
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 127;
 }
-

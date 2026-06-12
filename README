@@ -33,3 +33,27 @@ the character set used by your terminal emulator.  This is often set by
 default but on some operating systems you may need to do some additional setup
 (for FreeBSD, see http://www.freebsd.org/doc/handbook/using-localization.html)
 
+
+UTF-8 passthrough mode (-u)
+---------------------------
+
+By default every byte of the child's output is treated as CP437.  That is
+correct for pure CP437 sources, but on IRC much of the traffic is UTF-8 these
+days - emoji and accented characters from other clients come out as CP437
+mojibake.
+
+With the -u option, runs of non-ASCII bytes that form valid UTF-8 are passed
+through to the terminal unchanged, and only runs that are not valid UTF-8 are
+converted from CP437.  Since CP437 line drawing and ANSI art essentially never
+form valid UTF-8 sequences of any length, this lets CP437 artwork and UTF-8
+text coexist on the same screen:
+
+    cp437 -u BitchX irc.efnet.org
+
+In -u mode, terminal input is also passed to the child unconverted, so typed
+or pasted UTF-8 reaches the child (and the IRC network) intact instead of
+being transliterated to CP437.
+
+The heuristic is ambiguous only for an isolated two-byte pair of CP437 art
+characters with no adjacent non-ASCII bytes (e.g. a lone 0xC4 0xB4),
+which is rare in practice - art virtually always appears in longer runs.
